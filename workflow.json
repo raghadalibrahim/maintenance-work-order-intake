@@ -1,0 +1,196 @@
+{
+  "name": "Maintenance Work Order Intake",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false
+  },
+  "nodes": [
+    {
+      "id": "76252cb1-df45-498e-a642-000000000001",
+      "name": "Receive Maintenance Emails",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "event": "messageReceived",
+        "simple": false,
+        "maxResults": 10,
+        "filters": {
+          "q": "in:inbox label:n8n-maintenance",
+          "readStatus": "both"
+        },
+        "options": {
+          "downloadAttachments": false
+        }
+      }
+    },
+    {
+      "id": "76252cb1-df45-498e-a642-000000000002",
+      "name": "Parse Maintenance Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Use a stable, unique key for each mailbox.\nconst mailboxKey = 'maintenance-main';\nconst trim = value => typeof value === 'string' ? value.replace(/\\0/g, '').trim() : '';\nconst validId = value => /^[A-Za-z0-9_-]{1,160}$/.test(value);\nconst breaks = /^\\s*(?:>|[-–]{2,}\\s*(?:forwarded message|original message|\\u0627\\u0644\\u0631\\u0633\\u0627\\u0644\\u0629 \\u0627\\u0644\\u0623\\u0635\\u0644\\u064a\\u0629)|on .+ wrote:|\\u0641\\u064a .+ \\u0643\\u062a\\u0628[:：])/i;\nfunction parse(message) {\n  const rawId = trim(message?.id);\n  const messageId = validId(rawId) ? rawId : '';\n  const sourceUrl = messageId ? 'https://mail.google.com/mail/u/0/#all/' + messageId : '';\n  const subject = trim(message?.subject).slice(0, 300);\n  const record = {mailboxKey, messageId, sourceUrl, subject, sender:null, siteCode:null, description:null, reason:null};\n  if (!messageId) return {...record, reason:'missing_message_id'};\n  const senders = message?.from?.value;\n  const sender = Array.isArray(senders) && senders.length === 1 ? trim(senders[0]?.address).toLowerCase() : '';\n  if (!/^[^\\s@<>]+@[^\\s@<>]+\\.[^\\s@<>]+$/.test(sender) || sender.length > 254) return {...record, reason:'missing_or_ambiguous_sender'};\n  record.sender=sender;\n  const headers = message.headers ?? {};\n  if (/auto-(?:replied|generated)/i.test(trim(headers['auto-submitted']))) return {...record, reason:'automatic_reply'};\n  const rawBody=trim(message.text);\n  if (!rawBody) return {...record, reason:'missing_readable_text'};\n  if (rawBody.length>12000) return {...record, reason:'body_too_long'};\n  const lines=[];\n  for (const line of rawBody.split(/\\r?\\n/)) {\n    if (breaks.test(line)) break;\n    lines.push(line);\n  }\n  const fresh=lines.join('\\n').trim();\n  const fields=[...subject.split(/\\n/),...lines];\n  const codes=fields.flatMap(line=>Array.from(line.matchAll(/(?:^|\\[)\\s*(?:site(?: code)?)\\s*[:：]\\s*([A-Za-z0-9][A-Za-z0-9-]{1,39})(?=\\s*$|\\])/gi), match=>match[1].toUpperCase()));\n  const distinct=[...new Set(codes)];\n  if (distinct.length>1) return {...record,reason:'conflicting_site_codes'};\n  if (!distinct.length) return {...record,reason:'missing_site_code'};\n  record.siteCode=distinct[0];\n  const description=fresh.split('\\n').filter(line=>!/^\\s*(?:\\[?\\s*(?:site(?: code)?)\\s*[:：])/i.test(line)).join('\\n').trim();\n  if (description.length<12 || !/[\\p{L}]/u.test(description)) return {...record,reason:'missing_issue_description'};\n  if (description.length>4000) return {...record,reason:'description_too_long'};\n  return {...record,description};\n}\nreturn $input.all().map((item,index)=>{\n  let data;\n  try { data=parse(item.json); }\n  catch {\n    const id=trim(item.json?.id);\n    data={mailboxKey,messageId:validId(id)?id:'',sourceUrl:validId(id)?'https://mail.google.com/mail/u/0/#all/'+id:'',reason:'analysis_failed'};\n  }\n  // JSON in a one-element array keeps commas in the report inside one SQL parameter.\n  return {json:data,pairedItem:{item:index}};\n});"
+      }
+    },
+    {
+      "id": "76252cb1-df45-498e-a642-000000000003",
+      "name": "Process One Request",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "76252cb1-df45-498e-a642-000000000004",
+      "name": "Store Draft or Review Record",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        670,
+        120
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH incoming AS (\n  SELECT $1::jsonb AS payload\n), parsed AS (\n  SELECT payload->>'mailboxKey' AS mailbox_key,\n         NULLIF(payload->>'messageId', '') AS message_id,\n         payload->>'sender' AS sender_email,\n         payload->>'siteCode' AS requested_site,\n         payload->>'subject' AS subject,\n         payload->>'description' AS description,\n         payload->>'sourceUrl' AS source_url,\n         payload->>'reason' AS intake_reason\n  FROM incoming\n), checked AS (\n  SELECT p.*, s.site_code, a.sender_email AS approved_sender\n  FROM parsed p\n  LEFT JOIN maintenance_sites s ON s.site_code = p.requested_site AND s.active\n  LEFT JOIN maintenance_site_senders a ON a.site_code = s.site_code AND a.sender_email = p.sender_email\n), decision AS (\n  SELECT *, CASE\n    WHEN intake_reason IS NOT NULL THEN intake_reason\n    WHEN site_code IS NULL THEN 'unknown_or_inactive_site'\n    WHEN approved_sender IS NULL THEN 'sender_not_allowed_for_site'\n    ELSE 'draft_ready'\n  END AS reason\n  FROM checked\n), recorded AS (\n  INSERT INTO maintenance_intake AS existing\n    (mailbox_key, message_id, state, reason, sender_email, site_code, subject, description, source_url)\n  SELECT mailbox_key, message_id,\n         CASE WHEN reason = 'draft_ready' THEN 'draft' ELSE 'needs_review' END,\n         reason, sender_email, CASE WHEN approved_sender IS NOT NULL THEN site_code END,\n         subject, CASE WHEN reason = 'draft_ready' THEN description END, source_url\n  FROM decision WHERE message_id IS NOT NULL\n  ON CONFLICT (mailbox_key, message_id) DO UPDATE SET message_id = existing.message_id\n  RETURNING mailbox_key, message_id, state, reason, site_code, source_url\n)\nSELECT * FROM recorded\nUNION ALL\nSELECT mailbox_key, NULL, 'needs_review', COALESCE(intake_reason, 'missing_message_id'), NULL, source_url\nFROM parsed WHERE message_id IS NULL;",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [JSON.stringify($json)] }}"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "76252cb1-df45-498e-a642-000000000005",
+      "name": "Verify Save Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        890,
+        120
+      ],
+      "parameters": {
+        "jsCode": "const original=$('Parse Maintenance Request').item.json;\nconst response=$input.first().json;\nconst ok=!response.error && response.mailbox_key===original.mailboxKey &&\n  (response.message_id??'')===original.messageId && ['draft','needs_review'].includes(response.state);\nconst messages={\n  draft_ready:'Draft saved for review.',\n  missing_message_id:'Missing Gmail ID. No record saved.',\n  missing_or_ambiguous_sender:'Missing or ambiguous sender.',\n  automatic_reply:'Automatic reply.',\n  missing_readable_text:'No readable plain text.',\n  body_too_long:'Message exceeds the size limit.',\n  conflicting_site_codes:'Several site codes were found.',\n  missing_site_code:'Missing or unclear site code.',\n  missing_issue_description:'Insufficient issue description.',\n  description_too_long:'Description exceeds the length limit.',\n  unknown_or_inactive_site:'Unknown or inactive site.',\n  sender_not_allowed_for_site:'Sender not listed for this site.',\n  analysis_failed:'Could not parse this request.',\n};\nreturn [{json:{\n  state:ok?response.state:'save_unconfirmed',\n  recorded:ok&&Boolean(original.messageId),\n  messageId:original.messageId,\n  sourceUrl:original.sourceUrl,\n  siteCode:ok?response.site_code??null:null,\n  reason:ok?response.reason:'save_unconfirmed',\n  message:ok?(messages[response.reason]??'Check the stored record.'):'Save unconfirmed. Check the connection and retry the original execution.',\n}}];"
+      }
+    },
+    {
+      "id": "76252cb1-df45-498e-a642-000000000006",
+      "name": "Summarize Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "const results=$input.all().map(item=>item.json);\nconst failures=results.filter(result=>result.state==='save_unconfirmed');\nif(failures.length) throw new Error('Unconfirmed writes: '+failures.length+'. Message IDs: '+failures.map(x=>x.messageId||'missing').join(', ')+'. Check the batch before retrying.');\nconst unrecorded=results.filter(result=>!result.recorded);\nif(unrecorded.length) throw new Error('Unrecorded requests: '+unrecorded.length+'. Missing Gmail IDs. Inspect the batch results.');\nreturn results.map(json=>({json}));"
+      }
+    },
+    {
+      "id": "76252cb1-df45-498e-a642-000000000007",
+      "name": "Setup Guide",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -500
+      ],
+      "parameters": {
+        "width": 1000,
+        "height": 370,
+        "content": "## Maintenance Work Order Intake\n1. Run setup.sql, register active sites and add authorized sender addresses. Connect Gmail and PostgreSQL. Set a unique mailboxKey per inbox.\n2. Apply the n8n-maintenance label to incoming test emails. Use Site: SITE-01 on a separate line and describe the problem in plain text.\n3. Review draft and needs_review rows in maintenance_intake. Check the original email before dispatching anyone.\n4. Review failed batches before retrying. Reprocessing the same message preserves the first stored record."
+      }
+    }
+  ],
+  "connections": {
+    "Receive Maintenance Emails": {
+      "main": [
+        [
+          {
+            "node": "Parse Maintenance Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Maintenance Request": {
+      "main": [
+        [
+          {
+            "node": "Process One Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process One Request": {
+      "main": [
+        [
+          {
+            "node": "Summarize Batch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Store Draft or Review Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store Draft or Review Record": {
+      "main": [
+        [
+          {
+            "node": "Verify Save Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Save Result": {
+      "main": [
+        [
+          {
+            "node": "Process One Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
